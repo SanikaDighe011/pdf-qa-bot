@@ -5,3 +5,5 @@ google-genai
 streamlit
 python-dotenv
 scikit-learn
+pandas
+plotly
