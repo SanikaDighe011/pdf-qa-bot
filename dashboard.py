@@ -274,6 +274,46 @@ def ask_data(question, data):
 
 
 # ======================================================
+# Chat memory: turn a follow-up into a standalone question
+# ======================================================
+def short_text(m):
+    if m["role"] == "user":
+        return m["content"]
+    if m.get("content"):
+        return m["content"][:300]
+    if m.get("table") is not None:
+        return "(showed a table of results)"
+    return "(showed a result)"
+
+
+def make_standalone(question, history):
+    """If there is earlier chat, rewrite the question so it makes sense alone."""
+    if not history:
+        return question
+
+    lines = []
+    for m in history[-6:]:                      # last 3 question/answer pairs
+        who = "User" if m["role"] == "user" else "Assistant"
+        lines.append(f"{who}: {short_text(m)}")
+    chat = "\n".join(lines)
+
+    prompt = f"""Here is a conversation, followed by a new message from the user.
+Rewrite the new message as one complete, standalone question that can be understood
+without the conversation. If it is already standalone, return it unchanged.
+Return ONLY the question, nothing else.
+
+Conversation:
+{chat}
+
+New message: {question}"""
+
+    out = call_gemini(prompt)
+    if out.startswith("ERROR:") or not out.strip():
+        return question                         # fall back to the original
+    return out.strip().strip('"')
+
+
+# ======================================================
 # Router: which tool should answer?
 # ======================================================
 DATA_WORDS = [
@@ -335,6 +375,8 @@ with st.sidebar:
     mode = st.radio("Mode", ["Auto", "Documents", "Data"], horizontal=True)
     st.caption("Auto lets the AI decide. Switch manually if it picks wrong.")
 
+    use_memory = st.checkbox("Remember the conversation (follow-up questions)", value=True)
+
     if st.button("Clear chat"):
         st.session_state["messages"] = []
 
@@ -354,21 +396,30 @@ if not has_docs and not has_data:
 question = st.chat_input("Ask a question about your content")
 
 if question:
+    history = list(st.session_state["messages"])      # chat BEFORE this question
     st.session_state["messages"].append({"role": "user", "content": question})
     df = st.session_state.get("df")
 
-    if mode == "Documents" and has_docs:
-        route = "docs"
-    elif mode == "Data" and has_data:
-        route = "data"
-    else:
-        route = route_question(question, has_docs, has_data, df)
-
     with st.spinner("Thinking..."):
-        if route == "docs":
-            reply = ask_docs(st.session_state["collection"], question)
+        # 1. make the question standalone (uses chat memory)
+        standalone = make_standalone(question, history) if use_memory else question
+
+        # 2. choose the tool
+        if mode == "Documents" and has_docs:
+            route = "docs"
+        elif mode == "Data" and has_data:
+            route = "data"
         else:
-            reply = ask_data(question, df)
+            route = route_question(standalone, has_docs, has_data, df)
+
+        # 3. answer
+        if route == "docs":
+            reply = ask_docs(st.session_state["collection"], standalone)
+        else:
+            reply = ask_data(standalone, df)
+
+    if standalone.strip().lower() != question.strip().lower():
+        reply["rewritten"] = standalone
     st.session_state["messages"].append(reply)
 
 # ======================================================
@@ -380,14 +431,16 @@ with tab_chat:
     if not st.session_state["messages"]:
         st.write("Ask something like:")
         if has_docs:
-            st.write("- *What is a surrogate key?*  (from your documents)")
+            st.write("- *What is a surrogate key?*  then  *Explain that more simply*")
         if has_data:
-            st.write("- *How many customers churned?*  (from your data)")
+            st.write("- *How many customers churned?*  then  *What about only senior citizens?*")
 
     for i, m in enumerate(st.session_state["messages"]):
         with st.chat_message(m["role"]):
             if m["role"] == "assistant":
                 st.caption("📄 From documents" if m["kind"] == "docs" else "📊 From data")
+                if m.get("rewritten"):
+                    st.caption(f"💡 Understood as: {m['rewritten']}")
             if m.get("content"):
                 st.write(m["content"])
             if m.get("table") is not None:
