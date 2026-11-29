@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 document.pdf
 *.csv
+scan_test.pdf
+scan_page.png

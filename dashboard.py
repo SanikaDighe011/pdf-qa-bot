@@ -1,3 +1,4 @@
+import io
 import os
 import re
 import time
@@ -6,11 +7,13 @@ from dotenv import load_dotenv
 load_dotenv(override=True)
 
 import chromadb
+import fitz                      # PyMuPDF (reads PDFs, renders pages)
 import pandas as pd
 import plotly.express as px
+import pytesseract               # OCR bridge
 import streamlit as st
 from google import genai
-from pypdf import PdfReader
+from PIL import Image, ImageOps
 from sentence_transformers import SentenceTransformer
 
 st.set_page_config(page_title="Ask My Content", page_icon="🧠", layout="wide")
@@ -72,6 +75,44 @@ def call_gemini(prompt, rounds=3):
 
 
 # ======================================================
+# OCR helpers
+# ======================================================
+TESSERACT_PATH = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+if os.path.exists(TESSERACT_PATH):
+    pytesseract.pytesseract.tesseract_cmd = TESSERACT_PATH
+
+
+def tesseract_available():
+    try:
+        pytesseract.get_tesseract_version()
+        return True
+    except Exception:
+        return False
+
+
+def ocr_page(page):
+    """Turn one PDF page into an image, then read the text from the image."""
+    pix = page.get_pixmap(dpi=300)
+    img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("L")
+    img = ImageOps.autocontrast(img)
+    return pytesseract.image_to_string(img)
+
+
+def read_pdf_pages(f, use_ocr):
+    """Return a list of (page_number, text) and how many pages needed OCR."""
+    doc = fitz.open(stream=f.getvalue(), filetype="pdf")
+    pages, ocr_count = [], 0
+    for i, page in enumerate(doc):
+        text = page.get_text() or ""
+        if len(text.strip()) < 30 and use_ocr:      # almost empty -> probably a scan
+            text = ocr_page(page)
+            ocr_count += 1
+        pages.append((i + 1, text))
+    doc.close()
+    return pages, ocr_count
+
+
+# ======================================================
 # Documents (RAG)
 # ======================================================
 @st.cache_resource
@@ -97,21 +138,27 @@ def chunk_text(text, size=300, overlap=50):
     return chunks
 
 
-def build_index(files, pasted):
+def build_index(files, pasted, use_ocr):
     chunks, metas = [], []
+    ocr_total, empty_pages = 0, 0
+
     for f in files:
-        reader = PdfReader(f)
-        for i, page in enumerate(reader.pages):
-            text = page.extract_text() or ""
+        pages, ocr_count = read_pdf_pages(f, use_ocr)
+        ocr_total += ocr_count
+        for page_no, text in pages:
+            if not text.strip():
+                empty_pages += 1
             for c in chunk_text(text):
                 chunks.append(c)
-                metas.append({"source": f.name, "page": i + 1})
+                metas.append({"source": f.name, "page": page_no})
+
     if pasted.strip():
         for c in chunk_text(pasted):
             chunks.append(c)
             metas.append({"source": "pasted text", "page": 1})
+
     if not chunks:
-        return None, 0
+        return None, 0, ocr_total, empty_pages
 
     collection = db.create_collection(f"kb_{uuid.uuid4().hex}")
     collection.add(
@@ -120,7 +167,7 @@ def build_index(files, pasted):
         metadatas=metas,
         ids=[f"c{i}" for i in range(len(chunks))],
     )
-    return collection, len(chunks)
+    return collection, len(chunks), ocr_total, empty_pages
 
 
 def ask_docs(collection, question, k=4):
@@ -351,21 +398,35 @@ with st.sidebar:
     pasted = st.text_area("Or paste text", height=120)
     csv_file = st.file_uploader("CSV data", type="csv")
 
+    use_ocr = st.checkbox("Read scanned pages with OCR", value=True)
+    if use_ocr and not tesseract_available():
+        st.warning("Tesseract was not found, so scanned pages will be skipped.")
+        use_ocr = False
+
     if st.button("Process content"):
         if not pdfs and not pasted.strip() and csv_file is None:
             st.warning("Add a PDF, some text or a CSV first.")
         else:
-            with st.spinner("Processing..."):
+            with st.spinner("Processing... scanned pages take a few seconds each."):
                 st.session_state.pop("collection", None)
                 st.session_state.pop("df", None)
 
                 if pdfs or pasted.strip():
-                    collection, n = build_index(pdfs, pasted)
+                    collection, n, ocr_total, empty_pages = build_index(
+                        pdfs, pasted, use_ocr
+                    )
                     if collection is None:
-                        st.error("No text found in the documents.")
+                        st.error(
+                            "No text found. If your PDF is scanned, turn on OCR "
+                            "and make sure Tesseract is installed."
+                        )
                     else:
                         st.session_state["collection"] = collection
                         st.success(f"Documents ready ({n} chunks).")
+                        if ocr_total:
+                            st.info(f"OCR was used on {ocr_total} scanned page(s).")
+                        if empty_pages:
+                            st.warning(f"{empty_pages} page(s) had no readable text.")
                 if csv_file is not None:
                     st.session_state["df"] = load_csv(csv_file)
                     st.success(f"Data ready ({len(st.session_state['df']):,} rows).")
@@ -401,10 +462,8 @@ if question:
     df = st.session_state.get("df")
 
     with st.spinner("Thinking..."):
-        # 1. make the question standalone (uses chat memory)
         standalone = make_standalone(question, history) if use_memory else question
 
-        # 2. choose the tool
         if mode == "Documents" and has_docs:
             route = "docs"
         elif mode == "Data" and has_data:
@@ -412,7 +471,6 @@ if question:
         else:
             route = route_question(standalone, has_docs, has_data, df)
 
-        # 3. answer
         if route == "docs":
             reply = ask_docs(st.session_state["collection"], standalone)
         else:
